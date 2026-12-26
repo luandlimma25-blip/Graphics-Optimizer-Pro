@@ -1,0 +1,6 @@
+{
+  "name": "GameForge AI",
+  "description": "Plataforma Android de análise técnica de jogos, detecção de engines, inspeção de APK, otimização gráfica, telemetria de hardware e IA multimodelo.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
