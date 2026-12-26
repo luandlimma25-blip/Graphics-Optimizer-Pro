@@ -1,5 +1,8 @@
 package com.example
 
+import android.content.pm.ApplicationInfo
+import android.os.Bundle
+import android.os.PowerManager
 import androidx.room.Room
 import com.example.core.EvidenceLevel
 import com.example.core.HashUtils
@@ -9,10 +12,17 @@ import com.example.data.local.GameProjectEntity
 import com.example.engine.ApkStudioEngine
 import com.example.engine.BackupManager
 import com.example.engine.BinaryFormatParsers
+import com.example.engine.ConfigConfidence
+import com.example.engine.ConfigEngineHint
 import com.example.engine.ConfigParserAndOptimizer
 import com.example.engine.EngineDetector
+import com.example.engine.GameClassification
 import com.example.engine.GameScanner
 import com.example.engine.GraphicsProfile
+import com.example.engine.PerformanceTelemetry
+import com.example.engine.ShizukuEnvironmentProbe
+import com.example.engine.ShizukuManager
+import com.example.engine.ShizukuState
 import com.example.engine.ZipApkAnalyzer
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -386,5 +396,145 @@ class GameForgeCoreTest {
         } finally {
             db.close()
         }
+    }
+
+    @Test
+    fun gameScanner_multiSignal_neverClassifiesByPackageNameAlone() {
+        val fakeNamedApp = ApplicationInfo().apply {
+            packageName = "com.epic.fake.battle.game.shooter"
+            category = ApplicationInfo.CATEGORY_UNDEFINED
+            flags = 0
+        }
+        val resFake = GameScanner.classifyAppMultiSignal(fakeNamedApp, emptyList())
+        assertEquals(GameClassification.UNCLASSIFIED, resFake.classification)
+
+        val confirmedGame = ApplicationInfo().apply {
+            packageName = "com.vendor.title"
+            category = ApplicationInfo.CATEGORY_GAME
+        }
+        val resConfirmed = GameScanner.classifyAppMultiSignal(confirmedGame, emptyList())
+        assertEquals(GameClassification.CONFIRMED_GAME, resConfirmed.classification)
+
+        val probableByNativeLib = ApplicationInfo().apply {
+            packageName = "com.vendor.untagged"
+            category = ApplicationInfo.CATEGORY_UNDEFINED
+        }
+        val resProbLib = GameScanner.classifyAppMultiSignal(probableByNativeLib, listOf("libunity.so", "libil2cpp.so"))
+        assertEquals(GameClassification.PROBABLE_GAME, resProbLib.classification)
+        assertTrue(resProbLib.reasons.any { it.contains("Unity", ignoreCase = true) })
+
+        val probableByMetadata = ApplicationInfo().apply {
+            packageName = "com.vendor.metagame"
+            metaData = Bundle().apply { putString("com.google.android.gms.games.APP_ID", "12345") }
+        }
+        val resProbMeta = GameScanner.classifyAppMultiSignal(probableByMetadata, emptyList())
+        assertEquals(GameClassification.PROBABLE_GAME, resProbMeta.classification)
+    }
+
+    @Test
+    fun shizukuManager_handlesAllStatesAndDistinguishesUid0FromUid2000() {
+        val ctx = RuntimeEnvironment.getApplication()
+
+        class FakeProbe(
+            var installed: Boolean = false,
+            var alive: Boolean = false,
+            var preV11: Boolean = false,
+            var apiVersion: Int? = 13,
+            var currentUid: Int? = 2000,
+            var perm: Boolean = false,
+            var rationale: Boolean = false
+        ) : ShizukuEnvironmentProbe {
+            override fun isPackageInstalled() = installed
+            override fun isBinderAlive() = alive
+            override fun isPreV11() = preV11
+            override fun getVersion() = apiVersion
+            override fun getUid() = currentUid
+            override fun hasPermission() = perm
+            override fun shouldShowRationale() = rationale
+            override fun requestPermission(requestCode: Int) { perm = true }
+        }
+
+        val probe = FakeProbe()
+        val mgr = ShizukuManager(ctx, probe)
+
+        assertEquals(ShizukuState.NOT_INSTALLED, mgr.inspectStatus().state)
+
+        probe.installed = true
+        assertEquals(ShizukuState.STOPPED, mgr.inspectStatus().state)
+
+        probe.alive = true
+        probe.preV11 = true
+        assertEquals(ShizukuState.UNSUPPORTED_VERSION, mgr.inspectStatus().state)
+
+        probe.preV11 = false
+        assertEquals(ShizukuState.PERMISSION_REQUIRED, mgr.inspectStatus().state)
+
+        probe.rationale = true
+        assertEquals(ShizukuState.PERMISSION_DENIED, mgr.inspectStatus().state)
+
+        probe.rationale = false
+        probe.perm = true
+        probe.currentUid = 2000
+        val shellStatus = mgr.inspectStatus()
+        assertEquals(ShizukuState.CONNECTED_SHELL, shellStatus.state)
+        assertTrue(shellStatus.modeLabel.contains("UID 2000"))
+        assertFalse(shellStatus.capabilities.first { it.name.contains("/data/user/0") }.available)
+
+        probe.currentUid = 0
+        val rootStatus = mgr.inspectStatus()
+        assertEquals(ShizukuState.CONNECTED_ROOT, rootStatus.state)
+        assertTrue(rootStatus.capabilities.first { it.name.contains("/data/user/0") }.available)
+
+        probe.alive = false
+        assertEquals(ShizukuState.DISCONNECTED, mgr.inspectStatus().state)
+    }
+
+    @Test
+    fun configOptimizer_distinguishesEngineConfidencePreservesCommentsAndValidatesSyntax() {
+        val ueIni = """
+            [ScalabilityGroups]
+            sg.ShadowQuality=3 ; keep inline comment
+            MyCustomKey=42 # preserve me
+        """.trimIndent()
+        val ueParsed = ConfigParserAndOptimizer.parse("GameUserSettings.ini", ueIni)
+        assertEquals(ConfigEngineHint.UNREAL_ENGINE, ueParsed.engineHint)
+        assertTrue(ueParsed.syntaxValidation.isValid)
+        val shadow = ueParsed.parameters.first { it.key == "sg.ShadowQuality" }
+        assertEquals(ConfigConfidence.CONFIRMED_ENGINE_SCHEMA, shadow.confidence)
+        val custom = ueParsed.parameters.first { it.key == "MyCustomKey" }
+        assertEquals(ConfigConfidence.UNCONFIRMED_UNKNOWN, custom.confidence)
+
+        val ueOpt = ConfigParserAndOptimizer.applyProfile(ueParsed, GraphicsProfile.PERFORMANCE)
+        val uePatched = ConfigParserAndOptimizer.renderPatchedContent(ueOpt)
+        assertTrue(uePatched.contains("sg.ShadowQuality=1 ; keep inline comment"))
+        assertTrue(uePatched.contains("MyCustomKey=42 # preserve me"))
+        assertTrue(ConfigParserAndOptimizer.validateSyntax("INI", uePatched).isValid)
+
+        val genericJson = """{"graphics":{"shadowLevel":3,"unknownValue":7}}"""
+        val genParsed = ConfigParserAndOptimizer.parse("custom.json", genericJson)
+        assertEquals(ConfigEngineHint.PROPRIETARY_OR_GENERIC, genParsed.engineHint)
+        assertEquals(ConfigConfidence.IDENTIFIED_HEURISTIC, genParsed.parameters.first { it.key == "shadowLevel" }.confidence)
+        assertEquals(ConfigConfidence.UNCONFIRMED_UNKNOWN, genParsed.parameters.first { it.key == "unknownValue" }.confidence)
+
+        val unityJson = """{"QualitySettings":{"targetFrameRate":60,"vSyncCount":1,"shadowResolution":2}}"""
+        val unityParsed = ConfigParserAndOptimizer.parse("unity_cfg.json", unityJson)
+        assertEquals(ConfigEngineHint.UNITY, unityParsed.engineHint)
+        assertEquals(ConfigConfidence.CONFIRMED_ENGINE_SCHEMA, unityParsed.parameters.first { it.key == "vSyncCount" }.confidence)
+
+        assertFalse(ConfigParserAndOptimizer.validateSyntax("JSON", "{broken json").isValid)
+        assertFalse(ConfigParserAndOptimizer.validateSyntax("XML", "<root><unclosed></root>").isValid)
+        assertTrue(ConfigParserAndOptimizer.validateSyntax("XML", "<root><FrameRateLimit>60</FrameRateLimit></root>").isValid)
+    }
+
+    @Test
+    fun performanceTelemetry_mapsThermalStatusAndDoesNotFakeGpu() {
+        val ctx = RuntimeEnvironment.getApplication()
+        assertEquals("Normal (sem throttling)", PerformanceTelemetry.mapThermalStatus(PowerManager.THERMAL_STATUS_NONE))
+        assertEquals("Severo", PerformanceTelemetry.mapThermalStatus(PowerManager.THERMAL_STATUS_SEVERE))
+
+        val snap = PerformanceTelemetry.captureSnapshot(ctx)
+        assertFalse(snap.gpuLabel.equals("Mali-G615", ignoreCase = true))
+        assertTrue(snap.limitations.isNotEmpty())
+        assertTrue(snap.referenceProfileNote.isNotBlank())
     }
 }

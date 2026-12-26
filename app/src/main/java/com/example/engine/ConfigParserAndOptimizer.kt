@@ -2,7 +2,11 @@ package com.example.engine
 
 import com.example.core.EvidenceLevel
 import com.example.core.HashUtils
+import org.json.JSONArray
 import org.json.JSONObject
+import org.xml.sax.InputSource
+import java.io.StringReader
+import javax.xml.parsers.DocumentBuilderFactory
 
 enum class GraphicsProfile(val labelPt: String, val descriptionPt: String) {
     ULTRA_PERFORMANCE("Ultra Performance", "Prioriza menor carga GPU/CPU nos parâmetros realmente existentes."),
@@ -32,6 +36,24 @@ enum class GraphicsCategory(val labelPt: String) {
     OTHER("Outro parâmetro")
 }
 
+enum class ConfigEngineHint(val labelPt: String) {
+    UNREAL_ENGINE("Unreal Engine"),
+    UNITY("Unity"),
+    PROPRIETARY_OR_GENERIC("Engine proprietária / genérica")
+}
+
+enum class ConfigConfidence(val labelPt: String) {
+    CONFIRMED_ENGINE_SCHEMA("Confirmado (schema de engine)"),
+    IDENTIFIED_HEURISTIC("Identificado (heurística)"),
+    UNCONFIRMED_UNKNOWN("Desconhecido (preservado)")
+}
+
+data class SyntaxValidationResult(
+    val isValid: Boolean,
+    val summary: String,
+    val errors: List<String> = emptyList()
+)
+
 data class ConfigParameter(
     val id: String,
     val section: String,
@@ -43,7 +65,8 @@ data class ConfigParameter(
     val isKnownGraphicsParam: Boolean,
     val riskLevel: String,
     val reason: String,
-    val evidenceLevel: EvidenceLevel
+    val evidenceLevel: EvidenceLevel,
+    val confidence: ConfigConfidence = if (isKnownGraphicsParam) ConfigConfidence.CONFIRMED_ENGINE_SCHEMA else ConfigConfidence.UNCONFIRMED_UNKNOWN
 )
 
 data class ParsedConfigDocument(
@@ -53,7 +76,11 @@ data class ParsedConfigDocument(
     val sha256: String,
     val parameters: List<ConfigParameter>,
     val detectedFpsKeys: List<ConfigParameter>,
-    val missingStandardCategories: List<GraphicsCategory>
+    val missingStandardCategories: List<GraphicsCategory>,
+    val engineHint: ConfigEngineHint = ConfigEngineHint.PROPRIETARY_OR_GENERIC,
+    val engineEvidence: String = "Nenhum marcador conclusivo de engine pública encontrado.",
+    val syntaxValidation: SyntaxValidationResult = SyntaxValidationResult(true, "Sintaxe válida."),
+    val parseWarnings: List<String> = emptyList()
 )
 
 data class ConfigDiffLine(
@@ -66,51 +93,160 @@ data class ConfigDiffLine(
 
 object ConfigParserAndOptimizer {
 
+    const val MAX_CONFIG_CHARS = 2_000_000 // ~2 MB text safety limit
+
+    private val UNREAL_SCHEMA_KEYS = setOf(
+        "sg.resolutionquality", "sg.viewdistancequality", "sg.antialiasingquality",
+        "sg.shadowquality", "sg.globalilluminationquality", "sg.reflectionquality",
+        "sg.postprocessquality", "sg.texturequality", "sg.effectsquality",
+        "sg.foliagequality", "sg.shadingquality", "r.screenpercentage",
+        "r.raytracing", "r.raytracing.reflections", "r.raytracing.shadows",
+        "r.lumen.diffuseindirect.allow", "r.motionblurquality", "r.bloomquality",
+        "r.ambientocclusionlevels", "r.ssr.quality", "r.viewdistancescale",
+        "frameratelimit", "busevsync", "t.maxfps"
+    )
+
+    private val UNITY_SCHEMA_KEYS = setOf(
+        "targetframerate", "vsynccount", "mastertexturelimit",
+        "globaltexturemipmaplimit", "shadowresolution", "shadowdistance",
+        "shadowcascades", "antialiasing", "anisotropicfiltering",
+        "lodbias", "pixellightcount", "softparticles", "realtimereflectionprobes"
+    )
+
     fun parse(fileName: String, rawContent: String): ParsedConfigDocument {
-        val hash = HashUtils.sha256(rawContent.toByteArray(Charsets.UTF_8))
+        val safeContent = if (rawContent.length > MAX_CONFIG_CHARS) rawContent.take(MAX_CONFIG_CHARS) else rawContent
+        val warnings = mutableListOf<String>()
+        if (rawContent.length > MAX_CONFIG_CHARS) {
+            warnings.add("Arquivo truncado em $MAX_CONFIG_CHARS caracteres por proteção de memória.")
+        }
+
+        val hash = HashUtils.sha256(safeContent.toByteArray(Charsets.UTF_8))
         val lower = fileName.lowercase()
-        val trimmed = rawContent.trimStart()
+        val trimmed = safeContent.trimStart()
         val format = when {
             lower.endsWith(".json") || trimmed.startsWith("{") -> "JSON"
             lower.endsWith(".xml") || trimmed.startsWith("<") -> "XML"
+            lower.endsWith(".ini") || lower.endsWith(".cfg") || lower.endsWith(".conf") -> "INI"
+            trimmed.startsWith("[") && runCatching { JSONArray(trimmed) }.isSuccess -> "JSON"
             else -> "INI"
         }
-        val params = when (format) {
-            "JSON" -> parseJson(rawContent)
-            "XML" -> parseXml(rawContent)
-            else -> parseIni(rawContent)
+
+        val (rawParams, extraWarnings) = when (format) {
+            "JSON" -> parseJson(safeContent)
+            "XML" -> parseXml(safeContent)
+            else -> parseIni(safeContent)
         }
+        warnings.addAll(extraWarnings)
+
+        val (engineHint, engineEvidence) = detectEngineFromConfig(fileName, safeContent, rawParams)
+        val params = rawParams.map { enrichWithEngineConfidence(it, engineHint) }
+
         val foundCategories = params.map { it.category }.toSet()
         val missing = GraphicsCategory.entries
             .filter { it != GraphicsCategory.OTHER && it !in foundCategories }
         val fpsKeys = params.filter { it.category == GraphicsCategory.FPS_LIMIT || it.category == GraphicsCategory.VSYNC }
+        val syntax = validateSyntax(format, safeContent)
 
         return ParsedConfigDocument(
             fileName = fileName,
             format = format,
-            rawContent = rawContent,
+            rawContent = safeContent,
             sha256 = hash,
             parameters = params,
             detectedFpsKeys = fpsKeys,
-            missingStandardCategories = missing
+            missingStandardCategories = missing,
+            engineHint = engineHint,
+            engineEvidence = engineEvidence,
+            syntaxValidation = syntax,
+            parseWarnings = warnings
         )
     }
 
-    private fun parseIni(content: String): List<ConfigParameter> {
+    private fun detectEngineFromConfig(
+        fileName: String,
+        content: String,
+        params: List<ConfigParameter>
+    ): Pair<ConfigEngineHint, String> {
+        val lowerName = fileName.lowercase()
+        val sections = params.map { it.section.lowercase() }.toSet()
+        val keys = params.map { it.key.lowercase() }.toSet()
+
+        val hasUeSection = sections.any {
+            it == "scalabilitygroups" || it.startsWith("/script/engine") || it.contains("systemsettings")
+        }
+        val ueKeysMatched = keys.filter { it in UNREAL_SCHEMA_KEYS || it.startsWith("sg.") || it.startsWith("r.") }
+        if (hasUeSection || ueKeysMatched.isNotEmpty() || lowerName == "gameusersettings.ini" || lowerName == "scalability.ini") {
+            val detail = buildList {
+                if (hasUeSection) add("seção padrão UE")
+                if (ueKeysMatched.isNotEmpty()) add("${ueKeysMatched.size} chave(s) UE (${ueKeysMatched.take(3).joinToString()})")
+            }.joinToString(" · ").ifBlank { "nome de arquivo padrão Unreal ($fileName)" }
+            return ConfigEngineHint.UNREAL_ENGINE to "Evidência: $detail"
+        }
+
+        val unityKeysMatched = keys.filter { it in UNITY_SCHEMA_KEYS }
+        val hasUnityCue = content.contains("QualitySettings", ignoreCase = true) || sections.any { it.contains("unity") }
+        if (hasUnityCue || unityKeysMatched.size >= 2 || (unityKeysMatched.isNotEmpty() && lowerName.contains("unity"))) {
+            val detail = buildList {
+                if (hasUnityCue) add("bloco QualitySettings/Unity")
+                if (unityKeysMatched.isNotEmpty()) add("${unityKeysMatched.size} chave(s) Unity (${unityKeysMatched.take(3).joinToString()})")
+            }.joinToString(" · ")
+            return ConfigEngineHint.UNITY to "Evidência: $detail"
+        }
+
+        return ConfigEngineHint.PROPRIETARY_OR_GENERIC to
+            "Sem schema público confirmado de Unreal/Unity; chaves reconhecidas por palavra são tratadas apenas como heurística."
+    }
+
+    private fun enrichWithEngineConfidence(p: ConfigParameter, engine: ConfigEngineHint): ConfigParameter {
+        val k = p.key.lowercase()
+        val isEngineSchemaMatch = when (engine) {
+            ConfigEngineHint.UNREAL_ENGINE -> k in UNREAL_SCHEMA_KEYS
+            ConfigEngineHint.UNITY -> k in UNITY_SCHEMA_KEYS
+            ConfigEngineHint.PROPRIETARY_OR_GENERIC -> false
+        }
+        return when {
+            isEngineSchemaMatch -> p.copy(
+                confidence = ConfigConfidence.CONFIRMED_ENGINE_SCHEMA,
+                evidenceLevel = EvidenceLevel.CONFIRMED_BY_EVIDENCE,
+                riskLevel = if (p.category == GraphicsCategory.FPS_LIMIT || p.category == GraphicsCategory.VSYNC) "Baixo (manual)" else "Baixo a Moderado",
+                reason = "Chave confirmada no schema padrão ${engine.labelPt}."
+            )
+            p.isKnownGraphicsParam -> p.copy(
+                confidence = ConfigConfidence.IDENTIFIED_HEURISTIC,
+                evidenceLevel = EvidenceLevel.UNCONFIRMED,
+                riskLevel = "Moderado (confirmar no jogo)",
+                reason = "Correspondência por nome ('${p.key}'), mas não confirmada em schema oficial de engine para este jogo."
+            )
+            else -> p.copy(
+                confidence = ConfigConfidence.UNCONFIRMED_UNKNOWN,
+                evidenceLevel = EvidenceLevel.UNCONFIRMED,
+                riskLevel = "Alto (desconhecido)",
+                reason = "Parâmetro não catalogado; preservado intacto e nunca modificado automaticamente."
+            )
+        }
+    }
+
+    private fun parseIni(content: String): Pair<List<ConfigParameter>, List<String>> {
         val lines = content.split("\n")
         val result = mutableListOf<ConfigParameter>()
+        val warnings = mutableListOf<String>()
         var currentSection = "ROOT"
         lines.forEachIndexed { idx, rawLine ->
-            val line = rawLine.trim()
-            if (line.isEmpty() || line.startsWith(";") || line.startsWith("#")) return@forEachIndexed
-            if (line.startsWith("[") && line.endsWith("]")) {
-                currentSection = line.substring(1, line.length - 1).trim()
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith(";") || trimmed.startsWith("#")) return@forEachIndexed
+            if (trimmed.startsWith("[")) {
+                if (trimmed.endsWith("]")) {
+                    currentSection = trimmed.substring(1, trimmed.length - 1).trim()
+                } else {
+                    warnings.add("Linha ${idx + 1}: seção INI sem fechamento ']'.")
+                }
                 return@forEachIndexed
             }
-            val eqIdx = line.indexOf('=')
+            val eqIdx = trimmed.indexOf('=')
             if (eqIdx > 0) {
-                val key = line.substring(0, eqIdx).trim()
-                val value = line.substring(eqIdx + 1).trim()
+                val key = trimmed.substring(0, eqIdx).trim()
+                val rawValuePart = trimmed.substring(eqIdx + 1)
+                val value = stripIniInlineComment(rawValuePart).trim()
                 val (cat, known) = classifyKey(key)
                 result.add(
                     ConfigParameter(
@@ -129,18 +265,42 @@ object ConfigParserAndOptimizer {
                 )
             }
         }
-        return result
+        return result to warnings
     }
 
-    private fun parseJson(content: String): List<ConfigParameter> {
-        val result = mutableListOf<ConfigParameter>()
-        try {
-            val root = JSONObject(content)
-            flattenJson(root, "ROOT", result)
-        } catch (_: Exception) {
-            return emptyList()
+    private fun stripIniInlineComment(valueWithMaybeComment: String): String {
+        var inQuotes = false
+        for (i in valueWithMaybeComment.indices) {
+            val c = valueWithMaybeComment[i]
+            if (c == '"') inQuotes = !inQuotes
+            if (!inQuotes && (c == ';' || c == '#') && (i == 0 || valueWithMaybeComment[i - 1].isWhitespace())) {
+                return valueWithMaybeComment.substring(0, i)
+            }
         }
-        return result
+        return valueWithMaybeComment
+    }
+
+    private fun parseJson(content: String): Pair<List<ConfigParameter>, List<String>> {
+        val result = mutableListOf<ConfigParameter>()
+        val warnings = mutableListOf<String>()
+        val trimmed = content.trim()
+        return try {
+            if (trimmed.startsWith("[")) {
+                val arr = JSONArray(trimmed)
+                warnings.add("Raiz JSON é um array (${arr.length()} item(ns)); apenas objetos aninhados são listados como chaves.")
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i)
+                    if (item != null) flattenJson(item, "ROOT[$i]", result)
+                }
+            } else {
+                val root = JSONObject(trimmed)
+                flattenJson(root, "ROOT", result)
+            }
+            result to warnings
+        } catch (e: Exception) {
+            warnings.add("JSON inválido: ${e.message ?: e.javaClass.simpleName}")
+            emptyList<ConfigParameter>() to warnings
+        }
     }
 
     private fun flattenJson(obj: JSONObject, prefix: String, out: MutableList<ConfigParameter>) {
@@ -149,8 +309,25 @@ object ConfigParserAndOptimizer {
             val key = keys.next()
             val v = obj.opt(key)
             if (v is JSONObject) {
-                flattenJson(v, "$prefix.$key", out)
-            } else if (v != null) {
+                flattenJson(v, "$prefix/$key", out)
+            } else if (v is JSONArray) {
+                out.add(
+                    ConfigParameter(
+                        id = "$prefix::$key::${out.size}",
+                        section = prefix,
+                        key = key,
+                        originalValue = v.toString(),
+                        proposedValue = v.toString(),
+                        lineIndex = out.size,
+                        category = GraphicsCategory.OTHER,
+                        isKnownGraphicsParam = false,
+                        riskLevel = "Alto (array JSON)",
+                        reason = "Array preservado intacto (edição automática desativada por segurança).",
+                        evidenceLevel = EvidenceLevel.UNCONFIRMED,
+                        confidence = ConfigConfidence.UNCONFIRMED_UNKNOWN
+                    )
+                )
+            } else if (v != null && v != JSONObject.NULL) {
                 val (cat, known) = classifyKey(key)
                 out.add(
                     ConfigParameter(
@@ -171,12 +348,15 @@ object ConfigParserAndOptimizer {
         }
     }
 
-    private fun parseXml(content: String): List<ConfigParameter> {
+    private fun parseXml(content: String): Pair<List<ConfigParameter>, List<String>> {
         val result = mutableListOf<ConfigParameter>()
+        val warnings = mutableListOf<String>()
         val attrTagRegex = Regex("""<([A-Za-z0-9_.:-]+)[^>]*name\s*=\s*"([^"]+)"[^>]*(?:value\s*=\s*"([^"]*)")?[^>]*>([^<]*)</?""")
         val elementTextRegex = Regex("""^\s*<([A-Za-z0-9_.:-]+)(?:\s+[^>]*)?>([^<]+)</\1>\s*$""")
         val lines = content.split("\n")
         lines.forEachIndexed { idx, line ->
+            val trimmed = line.trim()
+            if (trimmed.startsWith("<!--") || trimmed.startsWith("<?xml")) return@forEachIndexed
             val attrMatch = attrTagRegex.find(line)
             if (attrMatch != null) {
                 val tag = attrMatch.groupValues[1]
@@ -225,7 +405,7 @@ object ConfigParserAndOptimizer {
                 }
             }
         }
-        return result
+        return result to warnings
     }
 
     private fun classifyKey(rawKey: String): Pair<GraphicsCategory, Boolean> {
@@ -253,36 +433,41 @@ object ConfigParserAndOptimizer {
 
     /**
      * Proposes new values strictly on known keys that actually exist in the parsed file.
-     * Unknown parameters are never modified automatically.
+     * Never creates new keys and never modifies unknown parameters.
      */
     fun applyProfile(doc: ParsedConfigDocument, profile: GraphicsProfile): ParsedConfigDocument {
         if (profile == GraphicsProfile.CUSTOM) return doc
         val updated = doc.parameters.map { p ->
             if (!p.isKnownGraphicsParam) return@map p
             val isNumericInt = p.originalValue.toIntOrNull() != null
-            val isNumericDouble = p.originalValue.contains('.') && p.originalValue.toDoubleOrNull() != null
+            val isNumericDouble = p.originalValue.toDoubleOrNull() != null && !isNumericInt
             val isBool = p.originalValue.equals("true", true) || p.originalValue.equals("false", true)
+            val trustNote = if (p.confidence == ConfigConfidence.CONFIRMED_ENGINE_SCHEMA)
+                "Schema ${doc.engineHint.labelPt} confirmado"
+            else
+                "Sugestão heurística — valide o efeito no jogo"
 
             val (nextVal, reason) = when (p.category) {
                 GraphicsCategory.SHADOWS,
                 GraphicsCategory.REFLECTIONS,
                 GraphicsCategory.AMBIENT_OCCLUSION,
                 GraphicsCategory.GLOBAL_ILLUMINATION,
+                GraphicsCategory.TEXTURES,
                 GraphicsCategory.FOLIAGE,
                 GraphicsCategory.VIEW_DISTANCE,
                 GraphicsCategory.POST_PROCESS,
-                GraphicsCategory.EFFECTS,
                 GraphicsCategory.ANTI_ALIASING,
-                GraphicsCategory.TEXTURES -> {
+                GraphicsCategory.EFFECTS -> {
                     if (isNumericInt) {
+                        val orig = p.originalValue.toInt()
                         val target = when (profile) {
                             GraphicsProfile.ULTRA_PERFORMANCE -> 0
-                            GraphicsProfile.PERFORMANCE -> 1
-                            GraphicsProfile.BALANCED -> 2
-                            GraphicsProfile.QUALITY -> 3
-                            GraphicsProfile.CUSTOM -> p.originalValue.toInt()
+                            GraphicsProfile.PERFORMANCE -> 1.coerceAtMost(orig.coerceAtLeast(1))
+                            GraphicsProfile.BALANCED -> 2.coerceAtMost(orig.coerceAtLeast(2))
+                            GraphicsProfile.QUALITY -> 3.coerceAtLeast(orig)
+                            GraphicsProfile.CUSTOM -> orig
                         }
-                        target.toString() to "Ajuste conservador de escalabilidade (perfil ${profile.labelPt})."
+                        target.toString() to "Perfil ${profile.labelPt} ($trustNote)."
                     } else p.originalValue to "Tipo de valor não numérico mantido intacto por segurança."
                 }
                 GraphicsCategory.RESOLUTION -> {
@@ -297,7 +482,7 @@ object ConfigParserAndOptimizer {
                                 GraphicsProfile.CUSTOM -> p.originalValue
                             }
                             val formatted = if (isNumericInt) target.substringBefore('.') else target
-                            formatted to "Escala de resolução ajustada para perfil ${profile.labelPt} (não garante ganho fixo)."
+                            formatted to "Escala de resolução ajustada para perfil ${profile.labelPt} ($trustNote; não garante ganho fixo de FPS)."
                         } else p.originalValue to "Valor fora da faixa de porcentagem (10–150); mantido intacto."
                     } else p.originalValue to "Valor não numérico mantido intacto."
                 }
@@ -305,11 +490,11 @@ object ConfigParserAndOptimizer {
                     when {
                         isBool -> {
                             val next = profile == GraphicsProfile.QUALITY
-                            next.toString() to "Toggle alterado conforme perfil ${profile.labelPt}."
+                            next.toString() to "Toggle ajustado para perfil ${profile.labelPt} ($trustNote)."
                         }
                         isNumericInt -> {
                             val next = if (profile == GraphicsProfile.QUALITY) "1" else "0"
-                            next to "Redução de custo de pós-processamento/RT no perfil ${profile.labelPt}."
+                            next to "Redução de custo de pós-processamento/RT (${profile.labelPt}, $trustNote)."
                         }
                         else -> p.originalValue to "Mantido intacto."
                     }
@@ -335,7 +520,7 @@ object ConfigParserAndOptimizer {
             }
 
     /**
-     * Generates patched file content preserving unrelated lines and comments intact.
+     * Generates patched file content preserving unrelated lines, unknown keys, and inline comments.
      */
     fun renderPatchedContent(doc: ParsedConfigDocument): String {
         val changed = doc.parameters.filter { it.proposedValue != it.originalValue }
@@ -349,8 +534,12 @@ object ConfigParserAndOptimizer {
                         val eqIdx = raw.indexOf('=')
                         if (eqIdx > 0) {
                             val prefix = raw.substring(0, eqIdx + 1)
-                            val spacing = if (raw.length > eqIdx + 1 && raw[eqIdx + 1] == ' ') " " else ""
-                            lines[p.lineIndex] = "$prefix$spacing${p.proposedValue}"
+                            val afterEq = raw.substring(eqIdx + 1)
+                            val valueOnly = stripIniInlineComment(afterEq)
+                            val inlineComment = afterEq.substring(valueOnly.length)
+                            val leadingSpace = valueOnly.takeWhile { it.isWhitespace() }
+                            val trailingSpace = valueOnly.takeLastWhile { it.isWhitespace() }.takeIf { inlineComment.isNotEmpty() }.orEmpty()
+                            lines[p.lineIndex] = "$prefix$leadingSpace${p.proposedValue}$trailingSpace$inlineComment"
                         }
                     }
                 }
@@ -358,23 +547,30 @@ object ConfigParserAndOptimizer {
             }
             "JSON" -> {
                 runCatching {
-                    val root = JSONObject(doc.rawContent)
-                    for (p in changed) {
-                        val pathParts = p.section.removePrefix("ROOT").trimStart('.').split('.').filter { it.isNotBlank() }
-                        var cur = root
-                        for (part in pathParts) {
-                            cur = cur.optJSONObject(part) ?: break
+                    val trimmed = doc.rawContent.trim()
+                    if (trimmed.startsWith("[")) {
+                        val rootArr = JSONArray(trimmed)
+                        for (p in changed) {
+                            val idxMatch = Regex("""ROOT\[(\d+)](.*)""").find(p.section) ?: continue
+                            val arrIdx = idxMatch.groupValues[1].toIntOrNull() ?: continue
+                            var cur = rootArr.optJSONObject(arrIdx) ?: continue
+                            val subPath = idxMatch.groupValues[2].trimStart('/').split('/').filter { it.isNotBlank() }
+                            for (part in subPath) cur = cur.optJSONObject(part) ?: break
+                            cur.put(p.key, parseTypedJsonValue(p.proposedValue))
                         }
-                        val typed: Any = when {
-                            p.proposedValue.equals("true", true) -> true
-                            p.proposedValue.equals("false", true) -> false
-                            p.proposedValue.toIntOrNull() != null -> p.proposedValue.toInt()
-                            p.proposedValue.toDoubleOrNull() != null -> p.proposedValue.toDouble()
-                            else -> p.proposedValue
+                        rootArr.toString(2)
+                    } else {
+                        val root = JSONObject(trimmed)
+                        for (p in changed) {
+                            val pathParts = p.section.removePrefix("ROOT").trimStart('/').split('/').filter { it.isNotBlank() }
+                            var cur = root
+                            for (part in pathParts) {
+                                cur = cur.optJSONObject(part) ?: break
+                            }
+                            cur.put(p.key, parseTypedJsonValue(p.proposedValue))
                         }
-                        cur.put(p.key, typed)
+                        root.toString(2)
                     }
-                    root.toString(2)
                 }.getOrDefault(doc.rawContent)
             }
             else -> {
@@ -397,6 +593,49 @@ object ConfigParserAndOptimizer {
                 }
                 lines.joinToString("\n")
             }
+        }
+    }
+
+    private fun parseTypedJsonValue(raw: String): Any = when {
+        raw.equals("true", true) -> true
+        raw.equals("false", true) -> false
+        raw.toIntOrNull() != null -> raw.toInt()
+        raw.toDoubleOrNull() != null -> raw.toDouble()
+        else -> raw
+    }
+
+    fun validateSyntax(format: String, content: String): SyntaxValidationResult = when (format.uppercase()) {
+        "JSON" -> runCatching {
+            val trimmed = content.trim()
+            if (trimmed.startsWith("[")) JSONArray(trimmed) else JSONObject(trimmed)
+            SyntaxValidationResult(true, "JSON bem formado.")
+        }.getOrElse {
+            SyntaxValidationResult(false, "Erro de sintaxe JSON.", listOf(it.message ?: it.javaClass.simpleName))
+        }
+        "XML" -> runCatching {
+            val factory = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = false
+                runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            }
+            factory.newDocumentBuilder().parse(InputSource(StringReader(content)))
+            SyntaxValidationResult(true, "XML bem formado.")
+        }.getOrElse {
+            SyntaxValidationResult(false, "Erro de sintaxe XML.", listOf(it.message ?: it.javaClass.simpleName))
+        }
+        else -> {
+            val errs = mutableListOf<String>()
+            content.split("\n").forEachIndexed { idx, line ->
+                val t = line.trim()
+                if (t.isNotEmpty() && !t.startsWith(";") && !t.startsWith("#")) {
+                    if (t.startsWith("[") && !t.endsWith("]")) {
+                        errs.add("Linha ${idx + 1}: seção '[' sem fechamento ']'.")
+                    } else if (!t.startsWith("[") && !t.contains("=")) {
+                        errs.add("Linha ${idx + 1}: entrada sem separador '='.")
+                    }
+                }
+            }
+            if (errs.isEmpty()) SyntaxValidationResult(true, "INI válido.")
+            else SyntaxValidationResult(false, "${errs.size} alerta(s) de sintaxe INI.", errs.take(5))
         }
     }
 }

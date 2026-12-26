@@ -2,13 +2,14 @@ name: Android CI
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, 'fix/**' ]
   pull_request:
     branches: [ main, master ]
 
 jobs:
   build_and_test:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -19,8 +20,51 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Run unit tests
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Verify runtime dependencies graph
+        run: ./gradlew :app:dependencies --configuration debugRuntimeClasspath --console=plain > dependency-report.txt
+
+      - name: Run unit and Robolectric tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Compute Debug APK SHA-256
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK_PATH"
+          sha256sum "$APK_PATH" | tee "${APK_PATH}.sha256"
+          ls -lh "$APK_PATH"
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+
+      - name: Upload dependency report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-report
+          path: dependency-report.txt
+          if-no-files-found: ignore
+
+      - name: Upload Debug APK and SHA-256
+        uses: actions/upload-artifact@v4
+        with:
+          name: graphics-optimizer-pro-debug-apk
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/debug/app-debug.apk.sha256

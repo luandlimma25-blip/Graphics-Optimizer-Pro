@@ -50,6 +50,9 @@ import com.example.core.DataOrigin
 import com.example.core.EvidenceLevel
 import com.example.core.HashUtils
 import com.example.data.local.GameProjectEntity
+import com.example.engine.GameClassification
+import com.example.engine.GameScanner
+import com.example.engine.GameSortMode
 import com.example.engine.PackageScanReport
 import com.example.engine.ScannedAppInfo
 import com.example.ui.components.EmptyStatePanel
@@ -78,23 +81,27 @@ fun GamesScreen(
     onDeleteProject: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var tab by remember { mutableStateOf(1) } // Start on Biblioteca instalada so auto-scan shows right away!
-    var filterMode by remember { mutableStateOf(0) } // 0 Todos visíveis, 1 Apenas jogos, 2 APK legível
+    var tab by remember { mutableStateOf(1) }
+    var filterMode by remember { mutableStateOf(0) } // 0 Todos, 1 Confirmados, 2 Prováveis, 3 APK legível
+    var sortMode by remember { mutableStateOf(GameSortMode.CLASSIFICATION) }
     var searchQuery by remember { mutableStateOf("") }
 
-    val filteredScanned = remember(scannedApps, filterMode, searchQuery) {
-        scannedApps.filter { app ->
+    val filteredScanned = remember(scannedApps, filterMode, sortMode, searchQuery) {
+        val base = scannedApps.filter { app ->
             val matchesFilter = when (filterMode) {
-                1 -> app.isCategoryGame
-                2 -> app.isApkReadable
+                1 -> app.classification == GameClassification.CONFIRMED_GAME
+                2 -> app.classification == GameClassification.PROBABLE_GAME
+                3 -> app.isApkReadable
                 else -> true
             }
             val q = searchQuery.trim().lowercase()
             val matchesSearch = q.isEmpty() ||
                 app.displayName.lowercase().contains(q) ||
-                app.packageName.lowercase().contains(q)
+                app.packageName.lowercase().contains(q) ||
+                app.categorySource.lowercase().contains(q)
             matchesFilter && matchesSearch
         }
+        GameScanner.sortApps(base, sortMode)
     }
 
     val filteredProjects = remember(projects, searchQuery) {
@@ -112,7 +119,7 @@ fun GamesScreen(
         item {
             SectionHeader(
                 title = "Biblioteca de Jogos",
-                subtitle = "Detecção automática via PackageManager + SAF"
+                subtitle = "Detecção multi-sinal via PackageManager + SAF"
             )
             Spacer(modifier = Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -133,7 +140,7 @@ fun GamesScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("Buscar por nome ou pacote...") },
+                placeholder = { Text("Buscar por nome, pacote ou evidência...") },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 singleLine = true,
                 modifier = Modifier
@@ -246,31 +253,52 @@ fun GamesScreen(
                     item {
                         FilterChip(
                             selected = filterMode == 0,
-                            onClick = {
-                                filterMode = 0
-                                if (scannedApps.isEmpty()) onScan(false)
-                            },
-                            label = { Text("Todos visíveis") }
+                            onClick = { filterMode = 0 },
+                            label = { Text("Todos (${scanReport?.totalLauncherVisible ?: scannedApps.size})") }
                         )
                     }
                     item {
                         FilterChip(
                             selected = filterMode == 1,
                             onClick = { filterMode = 1 },
-                            label = { Text("Apenas jogos (${scanReport?.gamesDetectedCount ?: 0})") }
+                            label = { Text("Confirmados (${scanReport?.confirmedGamesCount ?: 0})") }
                         )
                     }
                     item {
                         FilterChip(
                             selected = filterMode == 2,
                             onClick = { filterMode = 2 },
+                            label = { Text("Prováveis (${scanReport?.probableGamesCount ?: 0})") }
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = filterMode == 3,
+                            onClick = { filterMode = 3 },
                             label = { Text("APK legível") }
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(GameSortMode.entries) { mode ->
+                        FilterChip(
+                            selected = sortMode == mode,
+                            onClick = { sortMode = mode },
+                            label = { Text("Ordem: ${mode.labelPt}") }
                         )
                     }
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 GlassCard {
                     Text(scannerStatus, style = MaterialTheme.typography.titleSmall)
+                    scanReport?.let { rep ->
+                        Text(
+                            "Confirmados: ${rep.confirmedGamesCount} · Prováveis: ${rep.probableGamesCount} · Não classificados: ${rep.unclassifiedCount} · Somente Leanback: ${rep.leanbackOnlyCount}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
                     scanReport?.visibilityNotice?.let { notice ->
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(notice, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -283,12 +311,17 @@ fun GamesScreen(
                     EmptyStatePanel(
                         icon = Icons.Filled.Radar,
                         title = "Nenhum pacote nesse filtro",
-                        description = "Se nenhum jogo estiver marcado com CATEGORY_GAME, alterne para 'Todos visíveis' ou importe um APK via SAF. O aplicativo nunca exibe jogos simulados."
+                        description = "Alterne o filtro para 'Todos' ou importe um APK via SAF. O aplicativo nunca exibe jogos fictícios."
                     )
                 }
             } else {
                 items(filteredScanned, key = { it.packageName }) { app ->
                     val sem = LocalGameForgeColors.current
+                    val badgeColors = when (app.classification) {
+                        GameClassification.CONFIRMED_GAME -> Triple("CONFIRMADO", sem.confirmed, sem.confirmedBg)
+                        GameClassification.PROBABLE_GAME -> Triple("PROVÁVEL", sem.estimated, sem.hypothesisBg)
+                        GameClassification.UNCLASSIFIED -> Triple("NÃO CLASSIF.", sem.unavailable, sem.unavailableBg)
+                    }
                     GlassCard(onClick = { onAnalyzeScannedApp(app) }) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -318,11 +351,11 @@ fun GamesScreen(
                                 Text(app.displayName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(app.packageName, style = MaterialTheme.typography.labelSmall, fontFamily = JetBrainsMonoFamily, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            if (app.isCategoryGame) {
-                                StatusTag(text = "JOGO", fg = sem.confirmed, bg = sem.confirmedBg)
-                            }
+                            StatusTag(text = badgeColors.first, fg = badgeColors.second, bg = badgeColors.third)
                         }
                         Spacer(modifier = Modifier.height(6.dp))
+                        KeyValueRow("Origem", app.originSource)
+                        KeyValueRow("Evidência", app.categorySource)
                         KeyValueRow("Versão / SDK", "${app.versionName} (${app.versionCode}) · API ${app.minSdk ?: "?"}→${app.targetSdk ?: "?"}")
                         KeyValueRow("Splits / ABI", "${app.accessibleSplitCount}/${app.splitApkPaths.size} split(s) · ${app.primaryAbi}")
                         KeyValueRow("Assinatura", HashUtils.shortHash(app.signatureSha256), monoValue = true)

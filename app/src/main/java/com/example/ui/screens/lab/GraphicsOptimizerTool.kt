@@ -160,11 +160,33 @@ fun GraphicsOptimizerTool(
                 }
             } else {
                 item {
+                    val sem = LocalGameForgeColors.current
+                    val patchedPreview = if (diffs.isNotEmpty()) ConfigParserAndOptimizer.renderPatchedContent(doc) else doc.rawContent
+                    val patchedValidation = ConfigParserAndOptimizer.validateSyntax(doc.format, patchedPreview)
                     GlassCard {
                         Text(doc.fileName, style = MaterialTheme.typography.titleMedium)
                         KeyValueRow("Formato", doc.format)
+                        KeyValueRow("Engine detectada", doc.engineHint.labelPt)
+                        Text(doc.engineEvidence, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(modifier = Modifier.height(4.dp))
                         KeyValueRow("Chaves reais", "${doc.parameters.size} detectada(s)")
+                        KeyValueRow("Sintaxe original", doc.syntaxValidation.summary)
+                        if (diffs.isNotEmpty()) {
+                            KeyValueRow("Sintaxe pós-patch", patchedValidation.summary)
+                        }
                         KeyValueRow("SHA-256 original", HashUtils.shortHash(doc.sha256), monoValue = true)
+                        if (!patchedValidation.isValid) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                "Patch bloqueado: ${patchedValidation.errors.joinToString("; ")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = sem.error
+                            )
+                        }
+                        doc.parseWarnings.forEach { w ->
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text("Aviso: $w", style = MaterialTheme.typography.labelSmall, color = sem.estimated)
+                        }
                     }
                 }
 
@@ -184,9 +206,14 @@ fun GraphicsOptimizerTool(
 
                 item {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val canPatch = diffs.isNotEmpty() &&
+                            ConfigParserAndOptimizer.validateSyntax(
+                                doc.format,
+                                ConfigParserAndOptimizer.renderPatchedContent(doc)
+                            ).isValid
                         Button(
                             onClick = { showApplyApproval = true },
-                            enabled = diffs.isNotEmpty(),
+                            enabled = canPatch,
                             modifier = Modifier.weight(1f).testTag("optimizer_apply_backup")
                         ) {
                             Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -250,6 +277,7 @@ fun GraphicsOptimizerTool(
                             )
                         }
                         Spacer(modifier = Modifier.height(4.dp))
+                        Text("Confiança: ${p.confidence.labelPt}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
                         Text("Risco: ${p.riskLevel} · ${p.reason}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }

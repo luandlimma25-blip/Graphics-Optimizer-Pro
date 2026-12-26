@@ -8,6 +8,7 @@ import android.hardware.display.DisplayManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import android.view.Choreographer
 import android.view.Display
 import java.io.File
 import java.util.Locale
@@ -19,6 +20,7 @@ data class HardwareTelemetrySnapshot(
     val socLabel: String,
     val hardwareBoard: String,
     val gpuLabel: String,
+    val isReferenceProfileMatch: Boolean,
     val apiLevel: Int,
     val androidRelease: String,
     val cpuCores: Int,
@@ -40,7 +42,110 @@ data class HardwareTelemetrySnapshot(
     val timestampMs: Long = System.currentTimeMillis()
 )
 
+data class UiFrameStats(
+    val isRunning: Boolean = false,
+    val uiFps: Float? = null,
+    val avgFrameTimeMs: Float? = null,
+    val maxFrameTimeMs: Float? = null,
+    val droppedFrames: Int = 0,
+    val sampleCount: Int = 0,
+    val scopeNote: String = "Mede EXCLUSIVAMENTE a taxa de quadros da interface do próprio app (Choreographer). NÃO mede FPS de jogos externos."
+)
+
+/**
+ * Real Choreographer callback monitor for measuring ONLY this app's UI frame rate.
+ * Clearly scoped so users never mistake UI FPS for external game FPS.
+ */
+class UiChoreographerMonitor(
+    private val onStatsUpdate: (UiFrameStats) -> Unit
+) : Choreographer.FrameCallback {
+
+    private var running = false
+    private var lastFrameNanos = 0L
+    private var windowStartNanos = 0L
+    private var windowFrames = 0
+    private var totalDropped = 0
+    private var frameTimeSumMs = 0.0
+    private var maxFrameMs = 0f
+    private var sampleCount = 0
+
+    fun start() {
+        if (running) return
+        running = true
+        lastFrameNanos = 0L
+        windowStartNanos = 0L
+        windowFrames = 0
+        totalDropped = 0
+        frameTimeSumMs = 0.0
+        maxFrameMs = 0f
+        sampleCount = 0
+        onStatsUpdate(UiFrameStats(isRunning = true))
+        Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    fun stop() {
+        running = false
+        runCatching { Choreographer.getInstance().removeFrameCallback(this) }
+        onStatsUpdate(
+            UiFrameStats(
+                isRunning = false,
+                uiFps = null,
+                avgFrameTimeMs = if (sampleCount > 0) (frameTimeSumMs / sampleCount).toFloat() else null,
+                maxFrameTimeMs = if (sampleCount > 0) maxFrameMs else null,
+                droppedFrames = totalDropped,
+                sampleCount = sampleCount
+            )
+        )
+    }
+
+    override fun doFrame(frameTimeNanos: Long) {
+        if (!running) return
+        if (windowStartNanos == 0L) {
+            windowStartNanos = frameTimeNanos
+            lastFrameNanos = frameTimeNanos
+        } else {
+            val dtMs = (frameTimeNanos - lastFrameNanos) / 1_000_000f
+            lastFrameNanos = frameTimeNanos
+            if (dtMs in 0.5f..500f) {
+                frameTimeSumMs += dtMs
+                sampleCount++
+                if (dtMs > maxFrameMs) maxFrameMs = dtMs
+                if (dtMs > 33.4f) totalDropped++
+            }
+            windowFrames++
+            val elapsedNs = frameTimeNanos - windowStartNanos
+            if (elapsedNs >= 500_000_000L) {
+                val fps = (windowFrames * 1_000_000_000.0 / elapsedNs).toFloat()
+                onStatsUpdate(
+                    UiFrameStats(
+                        isRunning = true,
+                        uiFps = fps,
+                        avgFrameTimeMs = if (sampleCount > 0) (frameTimeSumMs / sampleCount).toFloat() else null,
+                        maxFrameTimeMs = if (sampleCount > 0) maxFrameMs else null,
+                        droppedFrames = totalDropped,
+                        sampleCount = sampleCount
+                    )
+                )
+                windowStartNanos = frameTimeNanos
+                windowFrames = 0
+            }
+        }
+        Choreographer.getInstance().postFrameCallback(this)
+    }
+}
+
 object PerformanceTelemetry {
+
+    fun mapThermalStatus(status: Int): String = when (status) {
+        PowerManager.THERMAL_STATUS_NONE -> "Normal (sem throttling)"
+        PowerManager.THERMAL_STATUS_LIGHT -> "Leve"
+        PowerManager.THERMAL_STATUS_MODERATE -> "Moderado"
+        PowerManager.THERMAL_STATUS_SEVERE -> "Severo"
+        PowerManager.THERMAL_STATUS_CRITICAL -> "Crítico"
+        PowerManager.THERMAL_STATUS_EMERGENCY -> "Emergência"
+        PowerManager.THERMAL_STATUS_SHUTDOWN -> "Desligamento iminente"
+        else -> "Indisponível"
+    }
 
     fun captureSnapshot(context: Context): HardwareTelemetrySnapshot {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -80,26 +185,24 @@ object PerformanceTelemetry {
 
         val thermalLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-            when (pm.currentThermalStatus) {
-                PowerManager.THERMAL_STATUS_NONE -> "Normal (sem throttling)"
-                PowerManager.THERMAL_STATUS_LIGHT -> "Leve"
-                PowerManager.THERMAL_STATUS_MODERATE -> "Moderado"
-                PowerManager.THERMAL_STATUS_SEVERE -> "Severo"
-                PowerManager.THERMAL_STATUS_CRITICAL -> "Crítico"
-                PowerManager.THERMAL_STATUS_EMERGENCY -> "Emergência"
-                PowerManager.THERMAL_STATUS_SHUTDOWN -> "Desligamento iminente"
-                else -> "Indisponível"
-            }
+            mapThermalStatus(pm.currentThermalStatus)
         } else {
             "Indisponível (requer Android 10+)"
         }
 
         val fullId = "${Build.MANUFACTURER} ${Build.MODEL} $socLabel".lowercase(Locale.US)
-        val isRefDevice = "edge 60 fusion" in fullId || "7300" in fullId || "mt6878" in fullId
+        val isRefDevice = "edge 60 fusion" in fullId || "mt6878" in fullId
         val refNote = if (isRefDevice) {
-            "Hardware compatível com o perfil de referência Motorola Edge 60 Fusion (Dimensity 7300 / Mali-G615)."
+            "Identificador compatível com o perfil de referência Motorola Edge 60 Fusion. Especificações da GPU e SoC só são confirmadas via leitura direta do driver/Vulkan."
         } else {
-            "Dispositivo detectado automaticamente (${Build.MANUFACTURER} ${Build.MODEL}). Diferente do perfil de referência Edge 60 Fusion."
+            "Dispositivo detectado pelo sistema (${Build.MANUFACTURER} ${Build.MODEL}). Diferente do perfil de referência Motorola Edge 60 Fusion."
+        }
+
+        // Strict honesty: never declare GPU confirmed solely from a device model string.
+        val gpuLabel = if (isRefDevice) {
+            "Não confirmada pelo SO (referência Edge 60 Fusion: Mali-G615)"
+        } else {
+            "Indisponível sem contexto GL/Vulkan"
         }
 
         return HardwareTelemetrySnapshot(
@@ -107,7 +210,8 @@ object PerformanceTelemetry {
             model = Build.MODEL,
             socLabel = socLabel,
             hardwareBoard = Build.BOARD,
-            gpuLabel = if (isRefDevice) "Mali-G615 (perfil de referência — confirme via Vulkan/GLES)" else "Indisponível sem contexto GL/Vulkan",
+            gpuLabel = gpuLabel,
+            isReferenceProfileMatch = isRefDevice,
             apiLevel = Build.VERSION.SDK_INT,
             androidRelease = Build.VERSION.RELEASE,
             cpuCores = Runtime.getRuntime().availableProcessors(),
@@ -124,11 +228,12 @@ object PerformanceTelemetry {
             isCharging = isCharging,
             thermalStatusLabel = thermalLabel,
             referenceProfileNote = refNote,
-            cpuUsageEstimateNote = "Uso de CPU global por processo é restrito pelo SELinux no Android 8+ sem root.",
+            cpuUsageEstimateNote = "Uso global de CPU/GPU por processo é restrito pelo SELinux no Android 8+ sem root.",
             limitations = listOf(
                 "Sem root, o Android bloqueia /proc/stat global e temperatura interna do SoC/GPU.",
-                "A temperatura exibida é a da bateria (BatteryManager), não da GPU.",
-                "O FPS em tempo real do Performance Lab mede a taxa de quadros desta própria interface (Choreographer), não de jogos em segundo plano."
+                "A temperatura exibida é da bateria (BatteryManager), não da CPU/GPU.",
+                "Shizuku via depuração sem fio (UID 2000) não substitui root para telemetria privilegiada de jogos.",
+                "O monitor Choreographer do FPS Lab mede apenas a taxa de quadros desta própria interface."
             )
         )
     }
